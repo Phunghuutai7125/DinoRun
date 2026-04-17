@@ -1,0 +1,646 @@
+import pygame
+import cv2
+import mediapipe as mp
+import threading
+import random
+
+# ═══════════════════════════════
+#  GESTURE DETECTION (2-HAND IMPROVED)
+# ═══════════════════════════════
+mp_hands = mp.solutions.hands
+mp_draw = mp.solutions.drawing_utils
+
+current_action = "IDLE"
+cam_frame = None
+prev_hands_state = {"Left": None, "Right": None}  # For stabilization
+
+def count_fingers(hand_landmarks):
+    tips = [8, 12, 16, 20]
+    count = 0
+    for tip in tips:
+        # Detect if finger is raised (tip y < base y)
+        if hand_landmarks.landmark[tip].y < hand_landmarks.landmark[tip - 2].y:
+            count += 1
+    # thumb detection - check if thumb is extended (x checks)
+    if hand_landmarks.landmark[4].x < hand_landmarks.landmark[3].x:
+        count += 1
+    return count
+
+def get_left_action(finger_count):
+    """Left hand: Movement (SHIELD, JUMP, MOVE)"""
+    actions = {
+        0: "SHIELD",
+        1: "MOVE",
+        2: "JUMP",
+        3: "JUMP",  # 3 ngón cũng JUMP (dễ hơn)
+        4: "JUMP",
+        5: "JUMP",
+    }
+    return actions.get(finger_count, "IDLE")
+
+def get_right_action(finger_count):
+    """Right hand: Attack (FIREBALL, ROAR, JUMP)"""
+    actions = {
+        2: "JUMP",  # 2 ngón phải cũng dùng được
+        3: "FIREBALL",
+        4: "FIREBALL",
+        5: "ROAR",
+    }
+    return actions.get(finger_count, "IDLE")
+
+def combine_actions(left_action, right_action):
+    """Priority: Right hand attack > Left hand movement"""
+    # JUMP từ cả 2 tay đều được phép
+    if right_action == "JUMP" or left_action == "JUMP":
+        return "JUMP"
+    if right_action in ["FIREBALL", "ROAR"]:
+        return right_action
+    if left_action in ["MOVE", "SHIELD"]:
+        return left_action
+    return "IDLE"
+
+def camera_thread():
+    global current_action, cam_frame, prev_hands_state
+    cap = cv2.VideoCapture(0)
+    hands = mp_hands.Hands(
+        max_num_hands=2,
+        min_detection_confidence=0.4,  # Giảm threshold
+        min_tracking_confidence=0.2,   # Giảm hơn
+        model_complexity=0  # Lite model = nhanh hơn
+    )
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame = cv2.flip(frame, 1)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = hands.process(rgb)
+
+        left_action = "IDLE"
+        right_action = "IDLE"
+        current_hands_state = {"Left": None, "Right": None}
+
+        if result.multi_hand_landmarks and result.multi_handedness:
+            for i, hand in enumerate(result.multi_hand_landmarks):
+                mp_draw.draw_landmarks(frame, hand, mp_hands.HAND_CONNECTIONS)
+
+                # Get hand side with confidence check
+                classification = result.multi_handedness[i].classification[0]
+                hand_side = classification.label
+                confidence = classification.score
+
+                # Only process hand if confidence is high enough
+                if confidence < 0.2:  # Giảm threshold confidence
+                    continue
+
+                finger_count = count_fingers(hand)
+                current_hands_state[hand_side] = finger_count
+
+                if hand_side == "Left":
+                    left_action = get_left_action(finger_count)
+                else:  # Right
+                    right_action = get_right_action(finger_count)
+
+        # Combine actions with priority
+        current_action = combine_actions(left_action, right_action)
+        prev_hands_state = current_hands_state
+        cam_frame = frame.copy()
+    cap.release()
+    cap.release()
+
+t = threading.Thread(target=camera_thread, daemon=True)
+t.start()
+
+# ═══════════════════════════════
+#  PYGAME SETUP
+# ═══════════════════════════════
+pygame.init()
+
+SCREEN_W, SCREEN_H = 1000, 500
+screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+pygame.display.set_caption("Dino Run")
+clock = pygame.time.Clock()
+
+WHITE  = (255, 255, 255)
+BLACK  = (0,   0,   0)
+GREEN  = (50,  200, 50)
+RED    = (220, 50,  50)
+BLUE   = (50,  100, 220)
+YELLOW = (255, 220, 0)
+GRAY   = (180, 180, 180)
+ORANGE = (220, 100, 30)
+PURPLE = (255, 50,  255)
+
+font       = pygame.font.SysFont("Arial", 28, bold=True)
+font_small = pygame.font.SysFont("Arial", 20)
+font_big   = pygame.font.SysFont("Arial", 60, bold=True)
+
+# ═══════════════════════════════
+#  LEVEL CONFIGURATION
+# ═══════════════════════════════
+LEVEL_CONFIG = {
+    1: {"spawn_delay": 120, "enemy_speed": 4, "score_threshold": 200, "boss_spawn_chance": 0.05, "bg_color": (18, 120, 50)},
+    2: {"spawn_delay": 100, "enemy_speed": 5, "score_threshold": 400, "boss_spawn_chance": 0.10, "bg_color": (30, 80, 180)},
+    3: {"spawn_delay": 80, "enemy_speed": 6, "score_threshold": 600, "boss_spawn_chance": 0.15, "bg_color": (120, 80, 40)},
+    4: {"spawn_delay": 60, "enemy_speed": 7, "score_threshold": 800, "boss_spawn_chance": 0.25, "bg_color": (40, 40, 60)},
+    5: {"spawn_delay": 40, "enemy_speed": 8, "score_threshold": None, "boss_spawn_chance": 0.40, "bg_color": (80, 40, 100)},
+}
+
+# ═══════════════════════════════
+#  LOAD SPRITES
+# ═══════════════════════════════
+def load_sprite(path, size):
+    try:
+        img = pygame.image.load(path).convert_alpha()
+        return pygame.transform.scale(img, size)
+    except:
+        # Fallback: vẽ hình chữ nhật nếu không tìm thấy file
+        surf = pygame.Surface(size, pygame.SRCALPHA)
+        surf.fill((100, 100, 200, 200))
+        return surf
+
+rex_normal_img  = load_sprite("assest/images/rex_normal.png",  (90, 110))
+enemy_img       = load_sprite("assest/images/enemy.png",        (65, 65))
+boss_img        = load_sprite("assest/images/boss.png",         (140, 115))
+heart_img       = load_sprite("assest/images/heart.png",        (40, 40))
+
+# Fireball surface
+fireball_surf = pygame.Surface((24, 12), pygame.SRCALPHA)
+pygame.draw.ellipse(fireball_surf, (255, 150, 0), (0, 0, 24, 12))
+pygame.draw.ellipse(fireball_surf, (255, 255, 100), (4, 2, 16, 8))
+
+# Heart UI (small hearts for HP display)
+def create_heart_ui(size=20):
+    """Create a heart shape for UI display"""
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    # Draw simple heart shape (two circles + triangle)
+    pygame.draw.circle(surf, RED, (size // 3, size // 3), size // 4)
+    pygame.draw.circle(surf, RED, (2 * size // 3, size // 3), size // 4)
+    pygame.draw.polygon(surf, RED, [(size // 4, size // 2), (3 * size // 4, size // 2), (size // 2, size)])
+    return surf
+
+heart_ui = create_heart_ui(20)
+
+# ═══════════════════════════════
+#  BACKGROUND SYSTEM
+# ═══════════════════════════════
+def draw_background(screen, level):
+    cfg = LEVEL_CONFIG[level]
+    base_color = cfg["bg_color"]
+
+    if level == 1:
+        # Grassland: green with grass patches
+        screen.fill((20, 140, 50))
+        for x in range(0, SCREEN_W, 60):
+            pygame.draw.rect(screen, (15, 120, 40), (x, 380, 50, 50))
+            pygame.draw.rect(screen, (25, 160, 60), (x + 10, 385, 20, 40))
+
+    elif level == 2:
+        # Beach with ocean waves
+        screen.fill(base_color)  # sky blue
+        # Sand
+        pygame.draw.rect(screen, (200, 180, 100), (0, 350, SCREEN_W, 150))
+        # Waves
+        for x in range(0, SCREEN_W + 100, 80):
+            frame = int(pygame.time.get_ticks() / 100) % 2
+            wave_y = 320 + frame * 10
+            pygame.draw.arc(screen, (100, 200, 255), (x - 40, wave_y, 80, 40), 0, 3.14, 3)
+
+    elif level == 3:
+        # Mountains
+        screen.fill(base_color)
+        # Mountain 1
+        pygame.draw.polygon(screen, (100, 70, 30), [(0, 400), (150, 200), (300, 400)])
+        pygame.draw.polygon(screen, (80, 60, 20), [(150, 200), (200, 180), (250, 200)])
+        # Mountain 2
+        pygame.draw.polygon(screen, (90, 60, 20), [(500, 450), (700, 150), (900, 450)])
+        pygame.draw.polygon(screen, (110, 80, 40), [(700, 150), (750, 140), (800, 150)])
+
+    elif level == 4:
+        # Dark forest
+        screen.fill(base_color)
+        # Tree silhouettes
+        for x in range(0, SCREEN_W, 120):
+            pygame.draw.rect(screen, (10, 10, 20), (x + 40, 280, 40, 170))  # trunk
+            pygame.draw.polygon(screen, (5, 5, 10), [(x + 20, 280), (x + 60, 120), (x + 100, 280)])  # foliage
+
+    elif level == 5:
+        # Mystical cave
+        screen.fill(base_color)
+        # Animated gradient effect
+        flicker = int(pygame.time.get_ticks() / 50) % 3
+        cave_color = (70 + flicker * 5, 30 + flicker * 3, 90 + flicker * 5)
+        pygame.draw.rect(screen, cave_color, (0, 0, SCREEN_W, SCREEN_H))
+        # Cave patterns
+        for i in range(3):
+            pygame.draw.circle(screen, (100, 50, 120), (SCREEN_W // 2 + i * 150 - 150, 200 + i * 50), 50 + i * 30)
+
+# ═══════════════════════════════
+#  GAME STATE
+# ═══════════════════════════════
+GROUND_Y     = 350
+ULTIMATE_REQ = 100  # Điểm cần tích để dùng laser
+
+def reset_game(next_level=False, restart=False):
+    global rex, rex_vel_y, is_jumping
+    global enemies, projectiles, health_pickups
+    global spawn_timer, shoot_cooldown
+    global score, current_hp, ultimate_score, ultimate_ready
+    global game_over, prev_action
+    global current_level, level_score, bosses
+    global laser_active, laser_duration
+
+    rex            = pygame.Rect(80, GROUND_Y, 90, 110)
+    rex_vel_y      = 0
+    is_jumping     = False
+    enemies        = []
+    projectiles    = []
+    bosses         = []
+    health_pickups = []
+    spawn_timer    = 0
+    shoot_cooldown = 0
+    score          = 0
+    current_hp     = 5  # Start with full HP
+    ultimate_score = 0
+    ultimate_ready = False
+    game_over      = False
+    prev_action    = "IDLE"
+    laser_active   = False
+    laser_duration = 0
+
+    # Level system
+    if restart:
+        current_level = 1
+    elif next_level:
+        current_level += 1
+    level_score    = 0
+
+reset_game()
+
+# Initialize game state
+current_level = 1
+level_score = 0
+bosses = []
+health_pickups = []
+current_hp = 5
+ultimate_score = 0
+ultimate_ready = False
+laser_active = False
+laser_duration = 0
+
+# ═══════════════════════════════
+#  GAME LOOP
+# ═══════════════════════════════
+running = True
+
+while running:
+    clock.tick(60)
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_r and game_over:
+                print("Restarting game...")
+                reset_game(restart=True)
+            if event.key == pygame.K_F12:
+                import datetime
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                filename = f"screenshot_{timestamp}.png"
+                pygame.image.save(screen, filename)
+                print(f"Screenshot saved as {filename}")
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            if game_over:
+                print("Click restart...")
+                reset_game(restart=True)
+
+    if not game_over:
+
+        # ── JUMP ──
+        if current_action == "JUMP" and not is_jumping:
+            rex_vel_y = -18
+            is_jumping = True
+
+        # ── FIREBALL ──
+        if current_action == "FIREBALL" and shoot_cooldown <= 0:
+            projectiles.append(pygame.Rect(rex.x + 90, rex.y + 40, 24, 12))
+            shoot_cooldown = 30
+
+        if shoot_cooldown > 0:
+            shoot_cooldown -= 1
+
+        # ── LASER Ultimate (ROAR) ──
+        if current_action == "ROAR" and prev_action != "ROAR":
+            if ultimate_score >= ULTIMATE_REQ:
+                # Activate laser for 3 seconds (180 frames at 60fps)
+                laser_active = True
+                laser_duration = 180
+                # Clear all enemies when laser activates
+                enemies.clear()
+                bosses.clear()
+                projectiles.clear()
+                # Reset ultimate charge
+                ultimate_score = 0
+                ultimate_ready = False
+
+        prev_action = current_action
+
+        # ── Gravity ──
+        if is_jumping:
+            rex_vel_y += 0.8
+            rex.y     += int(rex_vel_y)
+            if rex.y >= GROUND_Y:
+                rex.y      = GROUND_Y
+                is_jumping = False
+                rex_vel_y  = 0
+
+        # ── Get current level config ──
+        level_cfg = LEVEL_CONFIG[current_level]
+
+        # ── Spawn bosses or enemies ──
+        spawn_timer += 1
+        if spawn_timer >= level_cfg["spawn_delay"]:
+            spawn_timer = 0
+
+            # Check if we spawn a boss instead of regular enemy
+            if random.random() < level_cfg["boss_spawn_chance"]:
+                # Spawn boss
+                boss = {
+                    "x": SCREEN_W,
+                    "y": random.choice([350, 285, 220]),
+                    "health": 10,
+                    "frame": 0
+                }
+                bosses.append(boss)
+            else:
+                # Spawn regular enemy
+                enemy_y = random.choice([350, 285, 220])
+                enemies.append(pygame.Rect(SCREEN_W, enemy_y, 65, 65))
+
+                # 5% chance to spawn health pickup with enemy
+                if random.random() < 0.05 and current_hp < 5:
+                    health_pickup = {
+                        "x": SCREEN_W + random.randint(-50, 50),
+                        "y": random.choice([350, 285, 220]),
+                        "frame": 0
+                    }
+                    health_pickups.append(health_pickup)
+
+        # ── Update bosses ──
+        for boss in bosses[:]:
+            boss["x"] -= level_cfg["enemy_speed"] + 1
+            boss["frame"] += 1
+            # Simple oscillating pattern for boss movement
+            boss["y"] = 150 + int(40 * ((boss["frame"] % 100 - 50) / 50))
+
+            # Boss collision with rex
+            rex_rect = pygame.Rect(rex.x, rex.y, 90, 110)
+            boss_rect = pygame.Rect(boss["x"], boss["y"], 140, 115)
+            if rex_rect.colliderect(boss_rect):
+                if current_action != "SHIELD":
+                    current_hp -= 1
+                    if current_hp <= 0:
+                        game_over = True
+                # Remove boss after contact
+                bosses.remove(boss)
+                continue
+
+            # Remove boss if off-screen
+            if boss["x"] < -200:
+                bosses.remove(boss)
+
+        # ── Update enemies ──
+        for enemy in enemies[:]:
+            enemy.x -= level_cfg["enemy_speed"]
+            if enemy.x < -80:
+                enemies.remove(enemy)
+                continue
+            if rex.colliderect(enemy):
+                if current_action != "SHIELD":
+                    current_hp -= 1
+                    if current_hp <= 0:
+                        game_over = True
+                # Remove enemy after contact
+                enemies.remove(enemy)
+                continue
+
+        # ── Update fireball ──
+        for proj in projectiles[:]:
+            proj.x += 12
+            if proj.x > SCREEN_W:
+                projectiles.remove(proj)
+                continue
+
+            # Hit bosses
+            for boss in bosses[:]:
+                boss_rect = pygame.Rect(boss["x"], boss["y"], 140, 115)
+                if proj.colliderect(boss_rect):
+                    boss["health"] -= 1
+                    ultimate_score += 100  # +100 for hitting boss
+                    if proj in projectiles:
+                        projectiles.remove(proj)
+
+                    if boss["health"] <= 0:
+                        bosses.remove(boss)
+                        score          += 100
+                        level_score    += 100
+                        if ultimate_score >= ULTIMATE_REQ:
+                            ultimate_ready = True
+                    continue
+
+            # Hit regular enemies
+            for enemy in enemies[:]:
+                if proj.colliderect(enemy):
+                    enemies.remove(enemy)
+                    if proj in projectiles:
+                        projectiles.remove(proj)
+                    score          += 10
+                    level_score    += 10
+                    ultimate_score += 10  # +10 for hitting enemy
+                    if ultimate_score >= ULTIMATE_REQ:
+                        ultimate_ready = True
+                    break
+
+        # ── Update health pickups ──
+        for pickup in health_pickups[:]:
+            pickup["x"] -= level_cfg["enemy_speed"]
+            pickup["frame"] += 1
+
+            if pickup["x"] < -50:
+                health_pickups.remove(pickup)
+                continue
+
+            # Collision with rex
+            pickup_rect = pygame.Rect(pickup["x"], pickup["y"], 40, 40)
+            rex_rect = pygame.Rect(rex.x, rex.y, 90, 110)
+            if rex_rect.colliderect(pickup_rect):
+                if current_hp < 5:
+                    current_hp += 1
+                health_pickups.remove(pickup)
+                continue
+
+        # ── Level Progression ──
+        threshold = level_cfg["score_threshold"]
+        if threshold and level_score >= threshold:
+            if current_level < 5:
+                reset_game(next_level=True)
+            elif current_level == 5:
+                # Infinite mode - just keep going
+                pass
+
+        # ── Update laser duration ──
+        if laser_active:
+            laser_duration -= 1
+            if laser_duration <= 0:
+                laser_active = False
+
+    # ═══════════════════════════════
+    #  DRAW
+    # ═══════════════════════════════
+    try:
+        # Draw level background
+        draw_background(screen, current_level)
+
+        # Mặt đất
+        pygame.draw.rect(screen, (34, 85, 34),  (0, 430, SCREEN_W, 70))
+        pygame.draw.rect(screen, (28, 110, 28), (0, 430, SCREEN_W, 8))
+
+        # ── Rex sprite ──
+        screen.blit(rex_normal_img, (rex.x, rex.y - 10))
+
+        # ── Shield effect ──
+        if current_action == "SHIELD":
+            pygame.draw.circle(screen, (100, 180, 255),
+                               (rex.x + 45, rex.y + 50), 65, 3)
+
+        # ── Bosses ──
+        if not game_over:
+            for boss in bosses:
+                screen.blit(boss_img, (boss["x"], boss["y"]))
+                # Draw boss health bar
+                health_bar_w = 100
+                health_bar_fill = int(health_bar_w * max(0, boss["health"]) / 10)
+                pygame.draw.rect(screen, (60, 60, 60), (boss["x"], boss["y"] - 25, health_bar_w, 10))
+                pygame.draw.rect(screen, RED, (boss["x"], boss["y"] - 25, health_bar_fill, 10))
+                pygame.draw.rect(screen, WHITE, (boss["x"], boss["y"] - 25, health_bar_w, 10), 2)
+                screen.blit(font_small.render("BOSS", True, RED), (boss["x"] + 20, boss["y"] - 40))
+
+        # ── Enemies ──
+        if not game_over:
+            for enemy in enemies:
+                screen.blit(enemy_img, (enemy.x, enemy.y))
+
+        # ── Health Pickups ──
+        if not game_over:
+            for pickup in health_pickups:
+                # Rotate heart for visual effect
+                angle = (pickup["frame"] * 5) % 360
+                rotated_heart = pygame.transform.rotate(heart_img, angle)
+                rect = rotated_heart.get_rect(center=(pickup["x"] + 20, pickup["y"] + 20))
+                screen.blit(rotated_heart, rect.topleft)
+
+        # ── Laser Beam ──
+        if laser_active:
+            # Draw horizontal laser across screen
+            laser_y = rex.y + 50
+            # Main red beam
+            pygame.draw.line(screen, (255, 50, 50), (0, laser_y), (SCREEN_W, laser_y), 30)
+            # Glow effect
+            pygame.draw.line(screen, (255, 150, 150), (0, laser_y - 10), (SCREEN_W, laser_y - 10), 10)
+            pygame.draw.line(screen, (255, 150, 150), (0, laser_y + 10), (SCREEN_W, laser_y + 10), 10)
+
+        # ── Fireball ──
+        if not game_over:
+            for proj in projectiles:
+                screen.blit(fireball_surf, (proj.x, proj.y))
+
+        # ── UI: Action + Score ──
+        screen.blit(font.render(f"Action : {current_action}", True, WHITE), (10, 10))
+        screen.blit(font.render(f"Score  : {score}",          True, YELLOW), (10, 45))
+        screen.blit(font.render(f"Level  : {current_level}",  True, GREEN), (10, 80))
+
+        # ── UI: Heart HP Display ──
+        for i in range(5):
+            heart_x = 10 + (i * 25)
+            if i < current_hp:
+                # Filled heart
+                screen.blit(heart_ui, (heart_x, 115))
+            else:
+                # Empty heart (grayed out)
+                empty_heart = heart_ui.copy()
+                empty_heart.fill((80, 80, 80, 128), special_flags=pygame.SRCALPHA)
+                screen.blit(empty_heart, (heart_x, 115))
+
+        # ── UI: Thanh Ultimate (Laser Charge) ──
+        bar_x, bar_y, bar_w, bar_h = 10, 145, 220, 20
+        fill_w = int(bar_w * ultimate_score / ULTIMATE_REQ)
+        pygame.draw.rect(screen, (60, 60, 60),  (bar_x, bar_y, bar_w, bar_h))
+        pygame.draw.rect(screen, PURPLE,        (bar_x, bar_y, fill_w, bar_h))
+        pygame.draw.rect(screen, WHITE,         (bar_x, bar_y, bar_w, bar_h), 2)
+
+        if ultimate_ready:
+            if pygame.time.get_ticks() % 700 < 350:
+                screen.blit(
+                    font_small.render("LASER READY! - 5 ngon!", True, PURPLE),
+                    (bar_x, bar_y - 24)
+                )
+        else:
+            screen.blit(
+                font_small.render(f"LASER: {ultimate_score}/{ULTIMATE_REQ}", True, GRAY),
+                (bar_x, bar_y - 24)
+            )
+
+        # ── UI: Hướng dẫn ──
+        hints = [
+            "0 ngon = SHIELD",
+            "1 ngon = MOVE",
+            "2+ ngon (trái) = JUMP",
+            "2+ ngon (phải) = JUMP",
+            "3-4 ngon (phải) = FIREBALL",
+            "5 ngon (phải) = LASER (100pt)",
+            f"Lv.{current_level}: {level_score}/{LEVEL_CONFIG[current_level]['score_threshold'] or 'INFINITY'}",
+        ]
+        for i, hint in enumerate(hints):
+            screen.blit(font_small.render(hint, True, GRAY),
+                        (10, SCREEN_H - 160 + i * 20))
+
+        # ── Webcam nhỏ góc phải ──
+        if cam_frame is not None and not game_over:
+            cam_small = cv2.resize(cam_frame, (240, 180))
+            cam_rgb = cv2.cvtColor(cam_small, cv2.COLOR_BGR2RGB)
+            cam_surf = pygame.surfarray.make_surface(np.transpose(cam_rgb, (1, 0, 2)))
+            screen.blit(cam_surf, (SCREEN_W - 250, 10))
+            pygame.draw.rect(screen, WHITE, (SCREEN_W - 250, 10, 240, 180), 2)
+            screen.blit(font_small.render("Your hand", True, WHITE),
+                        (SCREEN_W - 195, 195))
+
+        # ── Game Over ──
+        if game_over:
+            print(f"DEBUG: Rendering game over screen. Score: {score}, Level: {current_level}")
+            overlay = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+            overlay.fill((0, 0, 0, 170))
+            screen.blit(overlay, (0, 0))
+
+            screen.blit(font_big.render("GAME OVER", True, RED),
+                        (SCREEN_W // 2 - 170, SCREEN_H // 2 - 80))
+            screen.blit(font.render(f"Score: {score}  |  Level: {current_level}", True, YELLOW),
+                        (SCREEN_W // 2 - 180, SCREEN_H // 2 + 20))
+
+            # Restart button - more visible
+            restart_text = "Press R or Click to RESTART"
+            restart_surf = font.render(restart_text, True, WHITE)
+            restart_rect = restart_surf.get_rect(center=(SCREEN_W // 2, SCREEN_H // 2 + 100))
+            # Draw background box
+            pygame.draw.rect(screen, (50, 50, 50), restart_rect.inflate(20, 20))
+            pygame.draw.rect(screen, YELLOW, restart_rect.inflate(20, 20), 3)
+            screen.blit(restart_surf, restart_rect)
+            print("DEBUG: Game over screen rendered")
+
+        pygame.display.flip()
+
+    except Exception as e:
+        print(f"ERROR in render: {e}")
+        import traceback
+        traceback.print_exc()
+
+pygame.quit()
